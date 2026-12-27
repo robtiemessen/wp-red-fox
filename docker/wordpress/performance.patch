@@ -1,0 +1,373 @@
+--- a/wp-includes/blocks/index.php
++++ b/wp-includes/blocks/index.php
+@@ -94,11 +94,14 @@
+ 		}
+ 	}
+ 
++	// wp_red_fox: a lookup instead of a search through 500 names, 300 times.
++	$files = array_flip( $files );
++
+ 	$register_style = static function ( $name, $filename, $style_handle ) use ( $blocks_url, $suffix, $wp_styles, $files ) {
+ 		$style_path = "{$name}/{$filename}{$suffix}.css";
+ 		$path       = wp_normalize_path( BLOCKS_PATH . $style_path );
+ 
+-		if ( ! in_array( $style_path, $files, true ) ) {
++		if ( ! isset( $files[ $style_path ] ) ) {
+ 			$wp_styles->add(
+ 				$style_handle,
+ 				false
+@@ -110,7 +113,7 @@
+ 		$wp_styles->add_data( $style_handle, 'path', $path );
+ 
+ 		$rtl_file = "{$name}/{$filename}-rtl{$suffix}.css";
+-		if ( is_rtl() && in_array( $rtl_file, $files, true ) ) {
++		if ( is_rtl() && isset( $files[ $rtl_file ] ) ) {
+ 			$wp_styles->add_data( $style_handle, 'rtl', 'replace' );
+ 			$wp_styles->add_data( $style_handle, 'suffix', $suffix );
+ 			$wp_styles->add_data( $style_handle, 'path', str_replace( "{$suffix}.css", "-rtl{$suffix}.css", $path ) );
+--- a/wp-includes/blocks.php
++++ b/wp-includes/blocks.php
+@@ -1168,6 +1168,23 @@
+ 		$after_block_visitor  = make_after_block_visitor( $hooked_blocks, $context, $callback );
+ 	}
+ 
++	/*
++	 * wp_red_fox: without hooked blocks this only parses, adds the theme name to template parts and
++	 * serializes again, which always gives the same result for the same content.
++	 */
++	$memo = null;
++	if (
++		empty( $hooked_blocks ) && null === $after_block_visitor && is_string( $content ) && isset( $content[31] )
++		&& ! has_filter( 'block_parser_class' ) && function_exists( 'wp_red_fox_memo_get' )
++	) {
++		$memo  = 'block-hooks:' . get_stylesheet();
++		$known = wp_red_fox_memo_get( $memo, $content );
++		if ( null !== $known ) {
++			return $known;
++		}
++		$memo_content = $content;
++	}
++
+ 	$block_allows_multiple_instances = array();
+ 	/*
+ 	 * Remove hooked blocks from `$hooked_block_types` if they have `multiple` set to false and
+@@ -1237,6 +1254,10 @@
+ 		$after_block_visitor
+ 	);
+ 	remove_filter( 'hooked_block_types', $suppress_single_instance_blocks, PHP_INT_MAX );
++
++	if ( null !== $memo ) {
++		wp_red_fox_memo_set( $memo, $memo_content, $content );
++	}
+ 
+ 	return $content;
+ }
+--- a/wp-includes/class-wp-block-parser.php
++++ b/wp-includes/class-wp-block-parser.php
+@@ -108,6 +108,19 @@
+ 			return array();
+ 		}
+ 
++		// wp_red_fox: identical documents have identical blocks.
++		$memo = self::class === static::class && isset( $document[31] ) && function_exists( 'wp_red_fox_memo_get' );
++		if ( $memo ) {
++			$known = wp_red_fox_memo_get( 'blocks', $document );
++			if ( null !== $known ) {
++				$this->document = $document;
++				$this->offset   = strlen( $document );
++				$this->output   = $known;
++				$this->stack    = array();
++				return $known;
++			}
++		}
++
+ 		$this->document = $document;
+ 		$this->offset   = 0;
+ 		$this->output   = array();
+@@ -117,6 +130,10 @@
+ 
+ 		while ( $this->proceed() ) {
+ 			continue;
++		}
++
++		if ( $memo ) {
++			wp_red_fox_memo_set( 'blocks', $document, $this->output );
+ 		}
+ 
+ 		return $this->output;
+--- a/wp-includes/class-wp-theme-json.php
++++ b/wp-includes/class-wp-theme-json.php
+@@ -751,6 +751,12 @@
+ 	 * }
+ 	 */
+ 	public static function get_viewport_media_queries( $viewport_settings = null, $options = array() ) {
++		// wp_red_fox: called for every block with the same arguments.
++		static $last = null, $last_result = null;
++		if ( array( $viewport_settings, $options ) === $last ) {
++			return $last_result;
++		}
++		$arguments = array( $viewport_settings, $options );
+ 		$breakpoints = self::sanitize_viewport_settings( $viewport_settings );
+ 
+ 		$responsive_media_queries = array();
+@@ -780,6 +786,8 @@
+ 				"@media (width > {$desktop_breakpoint})";
+ 		}
+ 
++		$last        = $arguments;
++		$last_result = $responsive_media_queries;
+ 		return $responsive_media_queries;
+ 	}
+ 
+@@ -1326,6 +1334,35 @@
+ 	 * @return array The sanitized output.
+ 	 */
+ 	protected static function sanitize( $input, $valid_block_names, $valid_element_names, $valid_variations ) {
++		/*
++		 * wp_red_fox: the schema for all blocks is large, and the outcome only depends on the
++		 * arguments and on constants of this class.
++		 */
++		if ( self::class === static::class && is_array( $input ) && function_exists( 'wp_red_fox_memo_get' ) ) {
++			static $memo = null, $memo_for = null;
++			if ( array( $valid_block_names, $valid_element_names, $valid_variations ) !== $memo_for ) {
++				$memo_for = array( $valid_block_names, $valid_element_names, $valid_variations );
++				$memo     = 'theme-json:' . md5( serialize( $memo_for ) );
++			}
++			try {
++				$key = serialize( $input );
++			} catch ( Throwable $e ) {
++				return self::sanitize_uncached( $input, $valid_block_names, $valid_element_names, $valid_variations );
++			}
++			$known = wp_red_fox_memo_get( $memo, $key );
++			if ( null === $known ) {
++				$known = self::sanitize_uncached( $input, $valid_block_names, $valid_element_names, $valid_variations );
++				wp_red_fox_memo_set( $memo, $key, $known );
++			}
++			return $known;
++		}
++		return static::sanitize_uncached( $input, $valid_block_names, $valid_element_names, $valid_variations );
++	}
++
++	/**
++	 * The original sanitize().
++	 */
++	private static function sanitize_uncached( $input, $valid_block_names, $valid_element_names, $valid_variations ) {
+ 		$output = array();
+ 
+ 		if ( ! is_array( $input ) ) {
+--- a/wp-includes/formatting.php
++++ b/wp-includes/formatting.php
+@@ -50,6 +50,7 @@
+ 		$closing_quote                   = null,
+ 		$opening_single_quote            = null,
+ 		$closing_single_quote            = null,
++		$memo_kind                       = null,
+ 		$open_q_flag                     = '<!--oq-->',
+ 		$open_sq_flag                    = '<!--osq-->',
+ 		$apos_flag                       = '<!--apos-->';
+@@ -207,6 +208,26 @@
+ 
+ 		$dynamic_characters['dash']   = array_keys( $dynamic );
+ 		$dynamic_replacements['dash'] = array_values( $dynamic );
++
++		// wp_red_fox: everything set up above that has an influence on the result.
++		$memo_kind = function_exists( 'wp_red_fox_memo_get' ) ? 'wptexturize:' . md5(
++			serialize(
++				array(
++					$static_characters,
++					$static_replacements,
++					$dynamic_characters,
++					$dynamic_replacements,
++					$apos,
++					$prime,
++					$double_prime,
++					$opening_quote,
++					$closing_quote,
++					$opening_single_quote,
++					$closing_single_quote,
++					wp_spaces_regexp(),
++				)
++			)
++		) : null;
+ 	}
+ 
+ 	// Must do this every time in case plugins use these filters in a context sensitive manner.
+@@ -236,6 +257,20 @@
+ 	$tagnames         = array_intersect( array_keys( $shortcode_tags ), $matches[1] );
+ 	$found_shortcodes = ! empty( $tagnames );
+ 	$shortcode_regex  = $found_shortcodes ? _get_wptexturize_shortcode_regex( $tagnames ) : '';
++
++	// wp_red_fox: from here on the result only depends on the text and these values.
++	$memo = null;
++	if ( null !== $memo_kind && is_string( $text ) && isset( $text[31] ) ) {
++		$memo = $memo_kind;
++		if ( $found_shortcodes || $no_texturize_tags !== $default_no_texturize_tags || $no_texturize_shortcodes !== $default_no_texturize_shortcodes ) {
++			$memo .= md5( serialize( array( $shortcode_regex, $no_texturize_tags, $no_texturize_shortcodes ) ) );
++		}
++		$known = wp_red_fox_memo_get( $memo, $text );
++		if ( null !== $known ) {
++			return $known;
++		}
++	}
++
+ 	$regex            = _get_wptexturize_split_regex( $shortcode_regex );
+ 
+ 	$textarr = preg_split( $regex, $text, -1, PREG_SPLIT_DELIM_CAPTURE | PREG_SPLIT_NO_EMPTY );
+@@ -300,7 +335,11 @@
+ 		}
+ 	}
+ 
+-	return implode( '', $textarr );
++	$result = implode( '', $textarr );
++	if ( null !== $memo ) {
++		wp_red_fox_memo_set( $memo, $text, $result );
++	}
++	return $result;
+ }
+ 
+ /**
+@@ -2286,6 +2325,16 @@
+  * @phpstan-return lowercase-string
+  */
+ function sanitize_title_with_dashes( $title, $raw_title = '', $context = 'display' ) {
++	// wp_red_fox: the same few class names and slugs come by many times per request.
++	static $known = array();
++	$known_key = null;
++	if ( is_string( $title ) && is_string( $context ) && ! isset( $title[200] ) ) {
++		$known_key = $context . '|' . $title;
++		if ( isset( $known[ $known_key ] ) ) {
++			return $known[ $known_key ];
++		}
++	}
++
+ 	$title = strip_tags( $title );
+ 	// Preserve escaped octets.
+ 	$title = preg_replace( '|%([a-fA-F0-9][a-fA-F0-9])|', '---$1---', $title );
+@@ -2403,6 +2452,13 @@
+ 	$title = preg_replace( '|-+|', '-', $title );
+ 	$title = trim( $title, '-' );
+ 
++	if ( null !== $known_key ) {
++		if ( count( $known ) >= 1000 ) {
++			$known = array();
++		}
++		$known[ $known_key ] = $title;
++	}
++
+ 	/** @var lowercase-string $title Only lowercase characters remain after the replacements above. */
+ 	return $title;
+ }
+@@ -3610,10 +3666,21 @@
+  * @return string Converted content with text smilies replaced with images.
+  */
+ function convert_smilies( $text ) {
+-	global $wp_smiliessearch;
++	global $wp_smiliessearch, $wp_smilies_quick_search;
+ 
+ 	if ( ! get_option( 'use_smilies' ) || empty( $wp_smiliessearch ) ) {
+ 		// Return default text.
++		return $text;
++	}
++
++	/*
++	 * wp_red_fox: without any smiley code in the text there is nothing to replace. The quick
++	 * search only counts as long as nobody changed the pattern it was made with.
++	 */
++	if (
++		is_string( $text ) && isset( $wp_smilies_quick_search ) && $wp_smilies_quick_search[0] === $wp_smiliessearch
++		&& 0 === preg_match( $wp_smilies_quick_search[1], $text )
++	) {
+ 		return $text;
+ 	}
+ 
+--- a/wp-includes/functions.php
++++ b/wp-includes/functions.php
+@@ -4827,8 +4827,19 @@
+ 	}
+ 
+ 	$options      = wp_parse_args( $options, array( 'associative' => false ) );
+-	$decoded_file = json_decode( file_get_contents( $filename ), $options['associative'] );
++	$json         = file_get_contents( $filename );
+ 
++	// wp_red_fox: identical file contents decode to identical arrays.
++	$memo = true === $options['associative'] && is_string( $json ) && function_exists( 'wp_red_fox_memo_get' );
++	if ( $memo ) {
++		$decoded_file = wp_red_fox_memo_get( 'json', $json );
++		if ( null !== $decoded_file ) {
++			return $decoded_file;
++		}
++	}
++
++	$decoded_file = json_decode( $json, $options['associative'] );
++
+ 	if ( JSON_ERROR_NONE !== json_last_error() ) {
+ 		wp_trigger_error(
+ 			__FUNCTION__,
+@@ -4842,6 +4853,10 @@
+ 		return $result;
+ 	}
+ 
++	if ( $memo ) {
++		wp_red_fox_memo_set( 'json', $json, $decoded_file );
++	}
++
+ 	return $decoded_file;
+ }
+ 
+@@ -4974,7 +4989,7 @@
+  * @global array $wp_smiliessearch
+  */
+ function smilies_init() {
+-	global $wpsmiliestrans, $wp_smiliessearch;
++	global $wpsmiliestrans, $wp_smiliessearch, $wp_smilies_quick_search;
+ 
+ 	// Don't bother setting up smilies if they are disabled.
+ 	if ( ! get_option( 'use_smilies' ) ) {
+@@ -5081,6 +5096,10 @@
+ 	}
+ 
+ 	$wp_smiliessearch .= ')(?=' . $spaces . '|$)/m';
++
++	// wp_red_fox: tells quickly whether a text contains any smiley code at all.
++	$quick                   = array_map( static fn( $code ) => preg_quote( (string) $code, '/' ), array_keys( $wpsmiliestrans ) );
++	$wp_smilies_quick_search = array( $wp_smiliessearch, '/' . implode( '|', $quick ) . '/' );
+ }
+ 
+ /**
+--- a/wp-includes/kses.php
++++ b/wp-includes/kses.php
+@@ -4055,6 +4055,23 @@
+ 		_deprecated_argument( __FUNCTION__, '2.8.1' ); // Never implemented.
+ 	}
+ 
++	/*
++	 * wp_red_fox: the same declarations are checked many times per request. Only remembered
++	 * while nobody filters the rules.
++	 */
++	static $known = array(), $known_protocols = null;
++	$known_key = null;
++	if ( is_string( $css ) && ! isset( $css[1000] ) && ! has_filter( 'safe_style_css' ) && ! has_filter( 'safecss_filter_attr_allow_css' ) ) {
++		if ( wp_allowed_protocols() !== $known_protocols || count( $known ) >= 1000 ) {
++			$known           = array();
++			$known_protocols = wp_allowed_protocols();
++		}
++		$known_key = '|' . $css;
++		if ( isset( $known[ $known_key ] ) ) {
++			return $known[ $known_key ];
++		}
++	}
++
+ 	$css = wp_kses_no_null( $css );
+ 	$css = str_replace( array( "\n", "\r", "\t" ), '', $css );
+ 
+@@ -4485,6 +4502,10 @@
+ 				$css .= $css_item;
+ 			}
+ 		}
++	}
++
++	if ( null !== $known_key ) {
++		$known[ $known_key ] = $css;
+ 	}
+ 
+ 	return $css;

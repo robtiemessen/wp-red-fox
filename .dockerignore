@@ -1,0 +1,4 @@
+*
+!docker
+!ext/wp_red_fox
+ext/wp_red_fox/*.lo
