@@ -1,7 +1,8 @@
 name: Image
 
 # Builds and tests the image, and publishes it to ghcr.io for amd64 and arm64.
-# Pull requests are only built and tested.
+# Pull requests are only built and tested. Once an hour it looks for a new version of
+# Springbok, the web server in the image, and builds only if there is one.
 
 on:
   push:
@@ -10,18 +11,49 @@ on:
   pull_request:
     paths-ignore: ["**.md", assets/**, LICENSE]
   workflow_dispatch:
+  schedule:
+    - cron: "23 * * * *"
 
+# Hourly checks have a group of their own: they would otherwise replace a waiting push.
 concurrency:
-  group: image-${{ github.ref }}
+  group: image-${{ github.ref }}-${{ github.event_name == 'schedule' }}
 
 permissions: {}
 
 env:
   IMAGE: ghcr.io/${{ github.repository }}
+  SPRINGBOK: ghcr.io/robtiemessen/springbok
+  # Records in the image which Springbok it contains.
+  LABEL: io.github.robtiemessen.springbok.digest
   DOCKER_BUILD_RECORD_UPLOAD: false
 
 jobs:
+  springbok:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      digest: ${{ steps.check.outputs.digest }}
+      build: ${{ steps.check.outputs.build }}
+    steps:
+      - name: Look for a new Springbok
+        id: check
+        run: |
+          new=$(docker buildx imagetools inspect "$SPRINGBOK:latest" --format '{{.Manifest.Digest}}')
+          [[ $new == sha256:* ]]
+          build=true
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then
+            used=$(docker buildx imagetools inspect "$IMAGE:latest" --format '{{json .Image}}' |
+              jq -r --arg label "$LABEL" '[.[].config.Labels[$label]] | unique | join(" ")')
+            echo "In the image: ${used:-unknown}"
+            [ "$new" != "$used" ] || build=false
+          fi
+          echo "Newest: $new, build: $build"
+          echo "digest=$new" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: springbok
+    if: needs.springbok.outputs.build == 'true'
     strategy:
       matrix:
         include:
@@ -42,9 +74,11 @@ jobs:
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Build
+        env:
+          DIGEST: ${{ needs.springbok.outputs.digest }}
         run: |
-          docker buildx build --load --target build -t try:build .
-          docker buildx build --load -t try:image .
+          docker buildx build --load --build-arg "SPRINGBOK_IMAGE=$SPRINGBOK@$DIGEST" --target build -t try:build .
+          docker buildx build --load --build-arg "SPRINGBOK_IMAGE=$SPRINGBOK@$DIGEST" -t try:image .
       - name: Test
         run: sh tests/ci.sh try:image try:build
 
@@ -61,7 +95,10 @@ jobs:
         with:
           context: .
           provenance: false
-          labels: org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          build-args: SPRINGBOK_IMAGE=${{ env.SPRINGBOK }}@${{ needs.springbok.outputs.digest }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            ${{ env.LABEL }}=${{ needs.springbok.outputs.digest }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
       - if: github.event_name != 'pull_request'
         id: digest

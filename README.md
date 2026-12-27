@@ -151,6 +151,7 @@ For a new WordPress version the patch has to apply as well; the image build stop
 ### Tests
 `sh tests/ci.sh <image> <image of the build stage>` runs everything below plus a check of the finished image, with only Docker.
 [GitHub Actions](.github/workflows/image.yml) does this on amd64 and arm64 for every change, and publishes the image if it passes.
+It also looks for a new version of Springbok every hour, and builds the image again if there is one.
 
 `tests/fuzz.php <wordpress> <seed> <cases>` prints one line per case; the output with `wp_red_fox.mode=off` and `=on` must be
 identical. `tests/behaviour.php <wordpress>` checks reflection, backtraces, exceptions, references and leaks.
