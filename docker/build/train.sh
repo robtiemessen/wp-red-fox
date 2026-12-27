@@ -25,13 +25,8 @@ chown -R www-data /tmp/train/wp
 chmod -R a+rwX "$php_dir"
 "$php_dir/sapi/fpm/php-fpm" $ini -F -y /tmp/train/fpm.conf & fpm=$!
 i=0; until [ -S /tmp/train/fpm.sock ]; do i=$((i + 1)); [ $i -lt 60 ] || { cat /tmp/train/fpm.log; exit 1; }; sleep 1; done
-cat > /tmp/train/nginx.conf <<'X'
-error_log stderr crit; pid /tmp/train/nginx.pid; events {}
-http { include /etc/nginx/mime.types; access_log off; client_body_temp_path /tmp/train/b; fastcgi_temp_path /tmp/train/f; proxy_temp_path /tmp/train/p; uwsgi_temp_path /tmp/train/u; scgi_temp_path /tmp/train/s;
- server { listen 8099; root /tmp/train/wp; index index.php; location / { try_files $uri $uri/ /index.php?$args; }
- location ~ \.php$ { include /etc/nginx/fastcgi_params; fastcgi_param SCRIPT_FILENAME $document_root$fastcgi_script_name; fastcgi_pass unix:/tmp/train/fpm.sock; fastcgi_buffers 32 16k; fastcgi_read_timeout 300s; } } }
-X
-nginx -c /tmp/train/nginx.conf
+ROOT=/tmp/train/wp LIVE=true HTTP_PORT=8099 PROXY=fastcgi://unix:/tmp/train/fpm.sock PROXY_TIMEOUT=300 springbok & web=$!
+i=0; until HTTP_PORT=8099 springbok healthcheck 2>/dev/null; do i=$((i + 1)); [ $i -lt 30 ] || exit 1; sleep 1; done
 u=http://localhost:8099
 curl -s -o /dev/null -c /tmp/train/jar -b 'wordpress_test_cookie=WP Cookie check' -d 'log=admin&pwd=train&testcookie=1' $u/wp-login.php
 code=$(curl -s -o /dev/null -w '%{http_code}' -b /tmp/train/jar $u/wp-admin/)
@@ -46,7 +41,7 @@ for i in 1 2; do for q in '' edit.php 'post.php?post=5&action=edit' plugins.php 
 	curl -s -o /dev/null -b /tmp/train/jar "$u/wp-admin/$q"
 done; done
 kill -QUIT $fpm; wait $fpm || true
-nginx -c /tmp/train/nginx.conf -s stop
+kill $web; wait $web || true
 kill $db; wait $db || true
 echo "profiles written: $(find "$php_dir" -name '*.gcda' | wc -l)"
 rm -rf /tmp/train

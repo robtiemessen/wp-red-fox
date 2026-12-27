@@ -30,6 +30,7 @@
 #include <unistd.h>
 #include "wrf_text.h"
 #include "wrf_cache.h"
+#include "wrf_guard.h"
 #include "fingerprints.h"
 
 #define WRF_VERSION "0.2.0"
@@ -96,6 +97,7 @@ ZEND_BEGIN_MODULE_GLOBALS(wp_red_fox)
 	char *cache_file;
 	zend_long cache_size;
 	zend_long memo_size;
+	char *no_php;
 	int mode;
 	const char *inactive;            /* why nothing is patched this request */
 	uint32_t ok, active, disabled;   /* bit sets over WRF_* */
@@ -686,6 +688,7 @@ static zend_op_array *(*prev_compile_file)(zend_file_handle *, int);
 
 static zend_op_array *wrf_compile_file(zend_file_handle *fh, int type)
 {
+	if (wrf_guard_refuses(fh, type)) return NULL;
 	zend_op_array *op = prev_compile_file(fh, type);
 	if (op && !G(inactive) && op->filename && !EG(exception)) scan(op->filename);
 	return op;
@@ -700,6 +703,7 @@ PHP_INI_BEGIN()
 	STD_PHP_INI_ENTRY("wp_red_fox.cache_file", "", PHP_INI_SYSTEM, OnUpdateString, cache_file, zend_wp_red_fox_globals, wp_red_fox_globals)
 	STD_PHP_INI_ENTRY("wp_red_fox.cache_size", "64M", PHP_INI_SYSTEM, OnUpdateLong, cache_size, zend_wp_red_fox_globals, wp_red_fox_globals)
 	STD_PHP_INI_ENTRY("wp_red_fox.memo_size", "8M", PHP_INI_SYSTEM, OnUpdateLong, memo_size, zend_wp_red_fox_globals, wp_red_fox_globals)
+	STD_PHP_INI_ENTRY("wp_red_fox.no_php", "", PHP_INI_SYSTEM, OnUpdateString, no_php, zend_wp_red_fox_globals, wp_red_fox_globals)
 PHP_INI_END()
 
 static bool in_list(const char *list, const char *name, size_t len)
@@ -729,6 +733,7 @@ static PHP_MINIT_FUNCTION(wp_red_fox)
 {
 	REGISTER_INI_ENTRIES();
 	wrf_cache_config(G(cache_file), G(cache_size), G(memo_size));
+	wrf_guard_config(G(no_php));
 #define N(n) s_##n = zend_string_init_interned(#n, sizeof(#n) - 1, 1); zend_string_hash_val(s_##n);
 	WRF_NAMES(N)
 #undef N
@@ -747,6 +752,7 @@ static PHP_MSHUTDOWN_FUNCTION(wp_red_fox)
 {
 	if (prev_compile_file && zend_compile_file == wrf_compile_file) zend_compile_file = prev_compile_file;
 	wrf_cache_shutdown();
+	wrf_guard_shutdown();
 	UNREGISTER_INI_ENTRIES();
 	return SUCCESS;
 }
@@ -757,6 +763,7 @@ static PHP_RINIT_FUNCTION(wp_red_fox)
 	ZEND_TSRMLS_CACHE_UPDATE();
 #endif
 	wrf_memo_rinit();
+	wrf_guard_rinit();
 	/* Installed here, not at startup, to sit outside OPcache's own hook. */
 	if (!prev_compile_file) {
 		prev_compile_file = zend_compile_file;

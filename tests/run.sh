@@ -39,6 +39,8 @@ patches() { # patched files against the original ones, with an empty and with a 
 other() {
 	$x -d wp_red_fox.cache_file="$here/cache" -d wp_red_fox.cache_size=2M -d wp_red_fox.memo_size=1M /t/cache.php > cache.out 2>&1; r=$?; grep -v '^ok' cache.out; result $r "shared cache"
 	for s in 1 2; do $x -d wp_red_fox.cache_file="$here/oc.$s" /t/object-cache.php "$here/original" /dropin.php $s; result $? "object cache, seed $s"; done
+	php -d phar.readonly=0 /t/guard.php make "$here/guard" 2>&1
+	for o in "" "$oc"; do $x -d phar.readonly=0 $o -d wp_red_fox.no_php="$here/guard/uploads:$here/guard/linked/" /t/guard.php run "$here/guard" > guard.out 2>&1; r=$?; grep -v '^ok' guard.out; result $r "no PHP from uploads${o:+, with OPcache}"; done
 	for m in off on; do $x $oc -d wp_red_fox.mode=$m /t/behaviour.php "$here/patched" > b.$m; r=$?; grep -v '^ok' b.$m; result $r "behaviour, mode $m"; done
 }
 fuzz 1 & fuzz 2 & patches 1 & wait

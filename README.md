@@ -1,7 +1,8 @@
 <p align="center"><img src="assets/logo.svg" width="160" alt="WP Red Fox logo"></p>
 <h1 align="center">WP Red Fox</h1>
 
-WordPress 7.2 on PHP 8.6 (FastCGI/FPM) and nginx, in a BusyBox-based image, with `wp_red_fox`:
+WordPress 7.2 on PHP 8.6 (FastCGI/FPM) and the [Springbok](https://github.com/robtiemessen/springbok) web server,
+in a BusyBox-based image, with `wp_red_fox`:
 a PHP extension that runs some hot WordPress core functions in C and keeps a shared cache in a memory-mapped file.
 PHP itself is compiled for WordPress, and the bundled WordPress has a few performance patches.
 
@@ -43,19 +44,35 @@ The names of the official `wordpress` image work here. Every `WORDPRESS_X` can a
 
 | Variable | Default | |
 |---|---|---|
-| `HTTP_PORT`, `HTTPS_PORT` | `80`, `443` | ports nginx listens on in the container |
+| `HTTP_PORT`, `HTTPS_PORT` | `80`, `443` | ports in the container. The web server is not root, so without Docker's own network they must be 1024 or higher |
 | `HTTPS_PUBLIC_PORT` | `HTTPS_PORT` | set when Docker publishes HTTPS on another port |
-| `SERVER_NAME` | `SSL_DOMAINS` or any | |
+| `TRUST_PROXY` | `true` without TLS | believe `X-Forwarded-*`. Switch it off if visitors reach the container directly. |
 | `SSL_MODE` | `off` | `off`, `letsencrypt`, `custom` |
 | `SSL_REDIRECT`, `SSL_HSTS_MAX_AGE` | `true`, off | |
 | `SSL_CERT`, `SSL_KEY` | `/certs/tls.crt`, `/certs/tls.key` | custom mode; replaced files are picked up within 5 minutes |
 | `SSL_DOMAINS`, `SSL_EMAIL`, `SSL_ACCEPT_TOS=true` | | required for Let's Encrypt |
 | `SSL_STAGING` | `false` | test against Let's Encrypt staging first |
+| `SSL_ACME_CA_FILE` | | CA to trust for your own `SSL_ACME_SERVER` |
 | `SSL_DNS_PROVIDER` | | use a DNS challenge ([lego provider](https://go-acme.github.io/lego/dns/) plus its variables), also for wildcards |
 | `SSL_ACME_SERVER`, `SSL_RENEW_DAYS` | Let's Encrypt, `30` | |
 
-Without a DNS provider, port **80** of the domain must reach `HTTP_PORT`. Keep the `/ssl` volume: it holds
+Without a DNS provider, port **443** of the domain must reach `HTTPS_PORT`: Let's Encrypt checks the domain there. Keep the `/ssl` volume: it holds
 the account and certificates.
+
+### Uploads can't run
+
+PHP refuses to run anything from `wp-content/uploads`, whatever the file is called and however it is reached: requested by a
+visitor, included by a badly written plugin (`include 'uploads/photo.jpg'`), or through a link, `phar://` or `php://filter`. The
+same goes for files that are still being uploaded. Plugins and themes that an administrator installs live in other folders and
+work as usual. Refusals are in `docker logs`.
+
+| Variable | Default | |
+|---|---|---|
+| `NO_PHP_DIRS` | `wp-content/uploads` | folders without PHP, separated by commas. `off` switches this off. |
+
+A few plugins keep PHP code of their own in the uploads folder (WP All Import's `functions.php`, for example) and need `off`.
+This doesn't stop a plugin that reads a file and passes the text to `eval()`, or one that lets visitors write into the plugins
+folder. If you never install plugins from the dashboard, `WORDPRESS_CONST_DISALLOW_FILE_MODS=true` hides that option altogether.
 
 ### Debugging
 
@@ -65,16 +82,17 @@ the account and certificates.
 | `WORDPRESS_DEBUG_LOG` | `stderr` | `stderr` = `docker logs`; `true` = `wp-content/debug.log`; or a path |
 | `PHP_DISPLAY_ERRORS`, `PHP_ERROR_REPORTING` | `Off`, `E_ALL & ~E_DEPRECATED` | |
 | `XDEBUG_MODE` | `off` | e.g. `debug`, `profile`. Also `XDEBUG_CLIENT_HOST`, `XDEBUG_CLIENT_PORT`, `XDEBUG_START`. Alpha release: the only one for PHP 8.6. |
-| `NGINX_LOG_LEVEL` | `warn` | |
 | `WP_RED_FOX_LOG` | `0` | log per request how much ran in C |
 
-### PHP and nginx
+### PHP and web server
 `PHP_MEMORY_LIMIT` (256M), `PHP_UPLOAD_MAX_FILESIZE` (64M), `PHP_MAX_EXECUTION_TIME` (60), `PHP_MAX_INPUT_VARS` (3000),
 `PHP_TIMEZONE` (UTC), `PHP_FPM_PM` (dynamic), `PHP_FPM_MAX_CHILDREN` (10), `PHP_FPM_START_SERVERS`, `PHP_FPM_MIN_SPARE`,
-`PHP_FPM_MAX_SPARE`, `PHP_FPM_MAX_REQUESTS`, `NGINX_WORKERS` (auto).
+`PHP_FPM_MAX_SPARE`, `PHP_FPM_MAX_REQUESTS`, `WEB_THREADS` (one per core).
 
-`NGINX_CACHE=on` caches whole pages for anonymous visitors for `NGINX_CACHE_TTL` (60s). Edits show up for them after that
-time. Logged-in users, carts, commenters and URLs with a query string are never cached.
+`PAGE_CACHE=on` caches whole pages for anonymous visitors for `PAGE_CACHE_TTL` seconds (60). Edits show up for them after that
+time. Logged-in users, carts, commenters and URLs with a query string are never cached. `X-Cache` in the response tells what
+happened. The pages share the memory of `WP_OBJECT_CACHE_SIZE`. A `.user.ini` with its own `auto_prepend_file` (some firewall
+plugins make one) switches this cache off.
 
 ### Performance
 
@@ -84,9 +102,11 @@ time. Logged-in users, carts, commenters and URLs with a query string are never 
 | `WP_OBJECT_CACHE_SIZE` | `64M` | size of that file; when full, the oldest entries go first |
 | `WP_RED_FOX_MEMO_SIZE` | `8M` | per PHP worker: ready-made results of the patched functions; `0` switches this off |
 | `WP_PATCHES` | `on` | `off` puts the original WordPress files back |
-| `NGINX_COMPRESSION` | `on` | Brotli and gzip |
+| `COMPRESSION` | `on` | Brotli and gzip |
 
 ## What makes it faster
+
+Measurements: [docs/performance.md](docs/performance.md).
 
 **PHP** is built without thread safety (FPM does not use threads) and optimized with a profile of real WordPress
 requests. Its code runs from OPcache, which is shared memory already.
@@ -104,8 +124,11 @@ input, and take the original path as soon as a plugin filters them. At every sta
 exactly the patched version are switched; updated or edited files are left alone. A WordPress update replaces them with
 unpatched ones, which works, just slower. `wp core verify-checksums` and security scanners will report these 7 files.
 
-**Compression.** CSS, JavaScript, SVG and fonts are compressed once at a high level and then served from nginx' cache, which
-is checked against the file every 5 seconds. With `NGINX_CACHE=on` pages are stored compressed as well.
+**Web server.** Springbok serves files and passes everything else to PHP over a Unix socket. It looks files up as they are
+requested, so uploads and new plugins work at once. CSS, JavaScript, SVG and fonts are compressed at a high level on first use
+and then kept in memory; pages are compressed on the way out, or stored compressed with `PAGE_CACHE=on`. Springbok has its own user, which cannot change WordPress and does not get its passwords.
+
+The old names `NGINX_CACHE`, `NGINX_CACHE_TTL`, `NGINX_COMPRESSION` and `NGINX_WORKERS` still work. There is no access log.
 
 ## The extension
 
@@ -134,9 +157,12 @@ identical. `tests/behaviour.php <wordpress>` checks reflection, backtraces, exce
 Both need an installed WordPress.
 `tests/patches.php` does the same for the patches: compare the output for the original and the patched files, twice, so that
 the second run uses a filled cache. `tests/cache.php` tests the shared cache with several processes that get killed at random;
-`tests/object-cache.php` compares the drop-in with WordPress' own cache.
+`tests/object-cache.php` compares the drop-in with WordPress' own cache. `tests/guard.php` tries to run code from the uploads
+folder in every way we know.
 
 ## License
 
 [GPL-2.0-or-later](LICENSE), like WordPress, because the patches and the C code are derived from it.
 WP Red Fox is not affiliated with or endorsed by the WordPress Foundation.
+
+<p align="center"><a href="https://github.com/robtiemessen/springbok"><img src="assets/powered-by-springbok.svg" alt="Powered by Springbok"></a></p>

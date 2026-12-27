@@ -9,8 +9,7 @@ put() { # keep the path, resolve symlinks
 	mkdir -p "$dst$(dirname "$1")"
 	cp -L "$1" "$dst$1"
 }
-bins="/usr/local/sbin/php-fpm /usr/local/bin/php /usr/sbin/nginx /usr/bin/lego /usr/bin/openssl /sbin/tini
-	/usr/lib/nginx/modules/ngx_http_brotli_filter_module.so"
+bins="/usr/local/sbin/php-fpm /usr/local/bin/php /usr/local/bin/springbok /usr/bin/lego /usr/bin/openssl /sbin/tini"
 for f in $bins "$extdir"/*.so; do
 	[ -e "$f" ] || { echo "missing $f" >&2; exit 1; }
 	put "$f"
@@ -19,14 +18,9 @@ for f in $bins "$extdir"/*.so; do
 		while read -r lib; do put "$lib"; done
 done
 
-mkdir -p "$dst/etc/nginx" "$dst/etc/ssl/certs" "$dst/usr/local/etc/php/conf.d" "$dst/usr/local/etc/php-fpm.d" \
-	"$dst/usr/src" "$dst/var/www/html" "$dst/var/log/nginx" "$dst/var/lib/nginx/tmp" "$dst/var/lib/nginx/logs" \
-	"$dst/var/cache/nginx" "$dst/run" "$dst/ssl"
+mkdir -p "$dst/etc/ssl/certs" "$dst/usr/local/etc/php/conf.d" "$dst/usr/local/etc/php-fpm.d" \
+	"$dst/usr/src" "$dst/var/www/html" "$dst/run" "$dst/ssl"
 cp /etc/passwd /etc/group "$dst/etc/"
-cp /etc/nginx/mime.types /etc/nginx/fastcgi_params "$dst/etc/nginx/"
-# Browsers refuse JavaScript modules without the right type.
-sed -i 's/\(application\/javascript *js\);/\1 mjs;/' "$dst/etc/nginx/mime.types"
-grep -q 'js mjs;' "$dst/etc/nginx/mime.types"
 cp -L /etc/ssl/certs/ca-certificates.crt "$dst/etc/ssl/certs/"
 ln -s certs/ca-certificates.crt "$dst/etc/ssl/cert.pem"
 cp -L /etc/ssl/openssl.cnf "$dst/etc/ssl/" 

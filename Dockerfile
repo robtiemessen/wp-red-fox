@@ -1,5 +1,8 @@
 # syntax=docker/dockerfile:1
 ARG PHP_IMAGE=php:8.6.1-fpm-alpine3.24
+ARG SPRINGBOK_IMAGE=ghcr.io/robtiemessen/springbok:latest
+
+FROM ${SPRINGBOK_IMAGE} AS springbok
 
 # ---- PHP, tuned for WordPress ---------------------------------------------
 # Same source and options as the official image, but without thread safety (FPM does not
@@ -9,7 +12,8 @@ FROM ${PHP_IMAGE} AS php
 RUN apk add --no-cache $PHPIZE_DEPS linux-headers icu-dev libzip-dev libpng-dev libjpeg-turbo-dev \
       libwebp-dev libavif-dev freetype-dev oniguruma-dev argon2-dev curl-dev libsodium-dev libxml2-dev \
       gnu-libiconv-dev openssl-dev readline-dev sqlite-dev zlib-dev bison re2c \
-      mariadb mariadb-client nginx
+      mariadb mariadb-client
+COPY --from=springbok /usr/local/bin/springbok /usr/local/bin/
 COPY docker/build/ /build/
 RUN gcc -O2 -Wall -fno-builtin -fPIC -c /build/fastmem.c -o /build/fastmem.o \
  && gcc -O1 -fno-builtin /build/fastmem-test.c /build/fastmem.o -o /tmp/fastmem-test && /tmp/fastmem-test
@@ -59,7 +63,9 @@ RUN cd /tmp/wp_red_fox && php gen-fingerprints.php /usr/src/wordpress | diff - f
 
 # ---- Only the files that are needed at runtime ----------------------------
 FROM build AS rootfs
-RUN apk add --no-cache nginx nginx-mod-http-brotli lego openssl tini ca-certificates icu-data-en
+RUN apk add --no-cache lego openssl tini ca-certificates icu-data-en
+# In the group of PHP, to reach its socket.
+RUN adduser -S -D -H -u 65532 -G www-data -s /sbin/nologin springbok
 COPY docker/collect.sh /tmp/collect.sh
 RUN sh /tmp/collect.sh /rootfs
 COPY docker/rootfs/ /rootfs/
